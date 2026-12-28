@@ -12,6 +12,9 @@ from . import config
 API = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
 UA = "PipaFuckPC/2.0"
 
+# В новых пакетах Flowseal движок называется winws2.exe (zapret2), в старых — winws.exe
+ENGINES = ("winws2.exe", "winws.exe")
+
 # Диапазоны Telegram (официальный список сети Telegram)
 TG_CIDRS = [
     "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.20.0/22",
@@ -39,10 +42,20 @@ def latest_release():
     return data["tag_name"], asset["browser_download_url"], int(asset.get("size", 0))
 
 
+def engine_exe(root):
+    """Полный путь к winws2.exe (предпочтительно) или winws.exe в bin, либо None."""
+    for name in ENGINES:
+        p = os.path.join(root, "bin", name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def find_root(base):
-    """Папка, в которой лежит bin\\winws.exe."""
+    """Папка, в которой лежит bin\\winws2.exe (или winws.exe)."""
     for dirpath, _dirs, files in os.walk(base):
-        if any(f.lower() == "winws.exe" for f in files) and os.path.basename(dirpath).lower() == "bin":
+        low = {f.lower() for f in files}
+        if os.path.basename(dirpath).lower() == "bin" and any(e in low for e in ENGINES):
             return os.path.dirname(dirpath)
     return None
 
@@ -56,7 +69,7 @@ def install_zip(zip_path, tag):
         z.extractall(dest)
     root = find_root(dest)
     if root is None:
-        raise RuntimeError("В архиве не найден bin\\winws.exe")
+        raise RuntimeError("В архиве не найден bin\\winws2.exe (или winws.exe)")
     # удаляем старые версии
     parent = os.path.dirname(dest)
     for name in os.listdir(parent):
@@ -92,7 +105,7 @@ def download_latest(progress=lambda done, total: None):
 
 def current_root():
     root = config.load().get("bundle_root") or ""
-    if root and os.path.isfile(os.path.join(root, "bin", "winws.exe")):
+    if root and engine_exe(root):
         return root
     return None
 
@@ -130,55 +143,79 @@ def _read_text(path):
     return raw.decode("utf-8", errors="replace")
 
 
-def parse_bat(path, root):
-    """Аргументы winws.exe из пресета .bat (список токенов) или None, если разобрать не удалось."""
-    lines = _read_text(path).splitlines()
-    start = next((i for i, l in enumerate(lines)
-                  if re.search(r'winws\.exe"?\s*(--|\^\s*$)', l, re.I)
-                  and not l.lstrip().lower().startswith(("rem", "::", "echo"))), None)
-    if start is None:
-        return None
-    buf, j = [], start
-    while j < len(lines):
-        l = lines[j].rstrip()
-        cont = l.endswith("^")
-        buf.append(l[:-1] if cont else l)
-        j += 1
-        if not cont:
-            break
-    joined = " ".join(buf)
-    m = re.search(r'winws\.exe"?\s*', joined, re.I)
-    rest = joined[m.end():]
+_ENGINE_RE = re.compile(r'winws2?\.exe"?\s*(--|\^\s*$)', re.I)
+_SET_RE = re.compile(r'^\s*set\s+"?([A-Za-z_][\w]*)=(.*?)"?\s*$', re.I)
 
-    bin_dir = os.path.join(root, "bin") + os.sep
-    lists_dir = os.path.join(root, "lists") + os.sep
-    table = {"bin": bin_dir, "lists": lists_dir, "~dp0": root + os.sep,
-             "gamefilter": "12", "gamefiltertcp": "12", "gamefilterudp": "12"}
-    bad = []
 
+def _subst(text, table, bad, root):
     def sub(mm):
-        key = mm.group(1).lower()
+        key = (mm.group(1) or mm.group(2)).lower()
         if key in table:
             return table[key]
         bad.append(key)
         return mm.group(0)
+    text = re.sub(r"%~dp0", lambda _m: root + os.sep, text, flags=re.I)   # одинарная форма %~dp0
+    text = text.replace("%%", "\0")
+    text = re.sub(r"%([^%\s]+)%|!([^!\s]+)!", sub, text)
+    return text.replace("\0", "%")
 
-    rest = re.sub(r"%([^%\s]+)%", sub, rest.replace("%%", "\0")).replace("\0", "%")
+
+def parse_bat(path, root, errors=None):
+    """Аргументы winws2.exe/winws.exe из пресета .bat (список токенов) или None (причина — в errors)."""
+    def fail(msg):
+        if errors is not None:
+            errors.append("%s: %s" % (os.path.basename(path), msg))
+        return None
+
+    lines = _read_text(path).splitlines()
+    start = next((i for i, l in enumerate(lines)
+                  if _ENGINE_RE.search(l) and not l.lstrip().lower().startswith(("rem", "::", "echo"))), None)
+    if start is None:
+        return fail("не найдена строка запуска winws2.exe/winws.exe")
+
+    sep = os.sep
+    table = {"bin": os.path.join(root, "bin") + sep, "lists": os.path.join(root, "lists") + sep,
+             "lua": os.path.join(root, "lua") + sep, "~dp0": root + sep,
+             "gamefilter": "12", "gamefiltertcp": "12", "gamefilterudp": "12", "youtubewsoptions": ""}
+    # переменные, заданные в самом bat до строки запуска: set "LUA=%~dp0lua\"
+    for l in lines[:start]:
+        m = _SET_RE.match(l)
+        if m:
+            probe_bad = []
+            val = _subst(m.group(2), table, probe_bad, root)
+            if not probe_bad:
+                if m.group(1).lower() in ("bin", "lists", "lua") and not val.endswith(("\\", "/")):
+                    val += sep
+                table[m.group(1).lower()] = val
+
+    buf, j, cont = [], start, True
+    while j < len(lines) and cont:
+        l = lines[j].rstrip()
+        j += 1
+        if buf and not l.strip():          # пустая строка внутри цепочки «^» — продолжаем
+            continue
+        cont = l.endswith("^")
+        buf.append(l[:-1] if cont else l)
+    joined = " ".join(buf)
+    m = re.search(r'winws2?\.exe"?\s*', joined, re.I)
+    rest = joined[m.end():]
+
+    bad = []
+    rest = _subst(rest, table, bad, root)
     if bad:
-        return None
-    tokens = split_args(rest)
-    tokens = [t for t in tokens if not t.startswith((">", "2>", "<"))]
-    if not tokens or not any(t.startswith(("--wf-", "--filter-")) for t in tokens):
-        return None
+        return fail("неизвестная переменная %s" % ", ".join("%" + b + "%" for b in sorted(set(bad))))
+    tokens = [t for t in split_args(rest) if not t.startswith((">", "2>", "<"))]
+    if not tokens or not any(t.startswith(("--wf-", "--filter-", "--lua-")) for t in tokens):
+        return fail("после имени движка нет аргументов")
     return tokens
 
 
-def load_strategies(root):
-    """Все пресеты general*.bat: [{"name", "args"}]."""
+def load_strategies(root, errors=None):
+    """Все пресеты general*.bat: [{"name", "args"}]. Причины пропуска — в errors."""
     out = []
     for f in sorted(os.listdir(root), key=lambda x: x.lower().rsplit(".", 1)[0]):
         if f.lower().startswith("general") and f.lower().endswith(".bat"):
-            args = parse_bat(os.path.join(root, f), root)
+            args = parse_bat(os.path.join(root, f), root, errors)
             if args:
                 out.append({"name": f[:-4], "args": args})
     return out

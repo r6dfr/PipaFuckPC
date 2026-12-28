@@ -18,24 +18,70 @@ from pipafuck import bundle, config, genome, probe, tuner, winws  # noqa: E402
 GENERAL = r'''@echo off
 chcp 65001 > nul
 cd /d "%~dp0"
-call service.bat status_zapret
 set "BIN=%~dp0bin\"
 set "LISTS=%~dp0lists\"
+call service.bat status_zapret
+call service.bat check_updates
+call service.bat load_game_filter
+call service.bat load_youtube_ws
+call service.bat load_user_lists
+
+set "LUA=%~dp0lua\"
 cd /d %BIN%
 
-start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,2053,%GameFilterTCP% --wf-udp=443,19294-19344,%GameFilterUDP% ^
---filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic="%BIN%quic_initial_www_google_com.bin" --new ^
---filter-tcp=80 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --new ^
---filter-tcp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern="%BIN%tls_clienthello_www_google_com.bin"
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
+
+--lua-init=@"%LUA%blobs.lua" ^
+
+--lua-init=@"%LUA%zapret-lib.lua" ^
+--lua-init=@"%LUA%zapret-antidpi.lua" ^
+
+--filter-udp=443 ^
+--hostlist="%LISTS%list-general.txt"         --hostlist="%LISTS%list-general-user.txt" ^
+
+--lua-desync=fake:blob=quic_google:repeats=6 ^
+
+--name="Discord Voice" ^
+
+--filter-l7=discord,stun ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
+
+--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^
+
+--name="Youtube" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^
+
+--filter-tcp=80,443 ^
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+
+--filter-tcp=%GameFilterTCP% ^
+--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all
 '''
-GENERAL_ALT = GENERAL.replace("multisplit --dpi-desync-split-seqovl=681", "fake,fakedsplit --dpi-desync-fooling=ts --dpi-desync-repeats=8 --dpi-desync-split-seqovl=681")
+GENERAL_ALT = GENERAL.replace(
+    "--filter-tcp=443 ^\n--hostlist=\"%LISTS%list-general.txt\" ^\n--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^",
+    "--filter-tcp=443 ^\n--hostlist=\"%LISTS%list-general.txt\" ^\n--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000 ^\n"
+    "--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=8 ^")
+GENERAL_OLD = r'''@echo off
+set "BIN=%~dp0bin\"
+set "LISTS=%~dp0lists\"
+start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^
+--filter-udp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic="%BIN%quic_initial_www_google_com.bin" --new ^
+--filter-tcp=80,443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=480 --dpi-desync-fooling=ts --dpi-desync-repeats=4 --new ^
+--filter-tcp=%GameFilterTCP% --ipset="%LISTS%ipset-all.txt" --dpi-desync=fake --dpi-desync-any-protocol=1
+'''
 
 
 def make_bundle():
     root = os.path.join(TMP, "zapret", "v1")
     os.makedirs(os.path.join(root, "bin"), exist_ok=True)
     os.makedirs(os.path.join(root, "lists"), exist_ok=True)
-    open(os.path.join(root, "bin", "winws.exe"), "wb").write(b"MZ")
+    open(os.path.join(root, "bin", "winws2.exe"), "wb").write(b"MZ")
+    os.makedirs(os.path.join(root, "lua"), exist_ok=True)
     open(os.path.join(root, "lists", "list-general.txt"), "w").write("youtube.com\n")
     open(os.path.join(root, "general.bat"), "w", encoding="utf-8").write(GENERAL)
     open(os.path.join(root, "general (ALT).bat"), "w", encoding="utf-8").write(GENERAL_ALT)
@@ -43,28 +89,55 @@ def make_bundle():
     return root
 
 
+def make_old_bundle():
+    root = os.path.join(TMP, "zapret_old")
+    os.makedirs(os.path.join(root, "bin"), exist_ok=True)
+    os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+    open(os.path.join(root, "bin", "winws.exe"), "wb").write(b"MZ")
+    open(os.path.join(root, "general.bat"), "w", encoding="utf-8").write(GENERAL_OLD)
+    return root
+
+
 class ParserTests(unittest.TestCase):
     def test_split_args(self):
         self.assertEqual(bundle.split_args('--a=1 --b="C:\\x y\\z.txt" --new'), ["--a=1", "--b=C:\\x y\\z.txt", "--new"])
 
-    def test_parse_preset(self):
+    def test_engine_detection(self):
         root = make_bundle()
-        args = bundle.parse_bat(os.path.join(root, "general.bat"), root)
-        self.assertIsNotNone(args)
-        self.assertEqual(args[0], "--wf-tcp=80,443,2053,12")
-        self.assertEqual(args[1], "--wf-udp=443,19294-19344,12")
-        self.assertIn("--new", args)
-        self.assertTrue(any(a.startswith("--hostlist=") and a.endswith("list-general-user.txt") for a in args))
-        self.assertTrue(all("%" not in a for a in args))
-        self.assertFalse(any(a == "^" or a.endswith("^") for a in args))
+        self.assertTrue(bundle.engine_exe(root).endswith("winws2.exe"))
+        self.assertEqual(bundle.find_root(os.path.dirname(root)), root)
+        old = make_old_bundle()
+        self.assertTrue(bundle.engine_exe(old).endswith("winws.exe"))
+
+    def test_parse_zapret2_preset(self):
+        root = make_bundle()
+        errors = []
+        args = bundle.parse_bat(os.path.join(root, "general.bat"), root, errors)
+        self.assertIsNotNone(args, errors)
+        self.assertEqual(args[0], "--wf-tcp-out=80,443,2053,2083,2087,2096,8443,12")
+        self.assertEqual(args[1], "--wf-udp-out=443,19294-19344,50000-50100,12")
+        lua = root + os.sep + "lua\\"
+        self.assertIn("--lua-init=@" + lua + "blobs.lua", args)          # пустая строка после ^ не обрывает цепочку
+        self.assertIn("--lua-init=@" + lua + "zapret-antidpi.lua", args)
+        self.assertIn("--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all", args)   # самая последняя строка
+        self.assertEqual(args.count("--name=Youtube"), 1)
+        self.assertTrue(all("%" not in a and not a.endswith("^") and a != "" for a in args))
         names = [s["name"] for s in bundle.load_strategies(root)]
         self.assertEqual(names, ["general", "general (ALT)"])
+
+    def test_parse_old_format(self):
+        root = make_old_bundle()
+        args = bundle.parse_bat(os.path.join(root, "general.bat"), root)
+        self.assertEqual(args[0], "--wf-tcp=80,443,12")
+        self.assertIn("--dpi-desync-fake-quic=" + root + os.sep + "bin\\" + "quic_initial_www_google_com.bin", args)
 
     def test_unknown_variable_rejected(self):
         root = make_bundle()
         p = os.path.join(root, "weird.bat")
-        open(p, "w").write('start /min "%BIN%winws.exe" --wf-tcp=%MYSTERY%\n')
-        self.assertIsNone(bundle.parse_bat(p, root))
+        open(p, "w").write('start /min "%BIN%winws2.exe" --wf-tcp-out=%MYSTERY%\n')
+        errors = []
+        self.assertIsNone(bundle.parse_bat(p, root, errors))
+        self.assertIn("%mystery%", errors[0])
 
     def test_telegram_rules_idempotent(self):
         root = make_bundle()
@@ -79,23 +152,45 @@ class ParserTests(unittest.TestCase):
 
 
 class GenomeTests(unittest.TestCase):
-    def test_generate_valid_unique(self):
+    def test_lua_roundtrip_and_blocks(self):
+        root = make_bundle()
+        args = bundle.load_strategies(root)[0]["args"]
+        self.assertEqual(genome.join(genome.blocks(args)), args)
+        func, params = genome.parse_lua("--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000")
+        self.assertEqual(func, "fake")
+        self.assertEqual(dict(params)["tls_mod"], "rnd,dupsid,sni=www.google.com")
+        self.assertEqual(genome.build_lua(func, params),
+                         "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000")
+
+    def test_generate_zapret2(self):
         root = make_bundle()
         strategies = bundle.load_strategies(root)
         pool = genome.build_pool(strategies)
-        self.assertIn("--dpi-desync-fooling", pool)
-        self.assertNotIn("--dpi-desync-fake-quic", pool)
+        self.assertIn(("hostfakesplit", "host"), pool["params"])
         parents = [(s["args"], 50) for s in strategies]
         tried = {tuple(s["args"]) for s in strategies}
-        out = genome.generate(parents, pool, tried, 10)
-        self.assertGreaterEqual(len(out), 5)
+        out = genome.generate(parents, pool, tried, 12)
+        self.assertGreaterEqual(len(out), 8)
         self.assertEqual(len({tuple(o) for o in out}), len(out))
+        base = strategies[0]["args"]
         for o in out:
-            self.assertFalse(tuple(o) in tried)
-            self.assertIn("--new", o)
-            # UDP/QUIC блок не тронут
-            self.assertIn("--dpi-desync-fake-quic=" + os.path.join(root, "bin") + os.sep + "quic_initial_www_google_com.bin", o)
-            self.assertEqual(o[0], "--wf-tcp=80,443,2053,12")
+            self.assertNotIn(tuple(o), tried)
+            self.assertEqual(o[:2], base[:2])                                   # --wf-*
+            self.assertEqual([t for t in o if t.startswith("--name=")], [t for t in base if t.startswith("--name=")])
+            # UDP/QUIC/Discord/игровой блоки не тронуты
+            for keep in ("--lua-desync=fake:blob=quic_google:repeats=6", "--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6",
+                         "--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all", "--filter-udp=443"):
+                self.assertIn(keep, o)
+            self.assertTrue(all(t.startswith("--lua-desync=") and len(t) > 13 for t in o if t.startswith("--lua-desync")))
+
+    def test_generate_old_format(self):
+        root = make_old_bundle()
+        strategies = bundle.load_strategies(root)
+        pool = genome.build_pool(strategies)
+        out = genome.generate([(strategies[0]["args"], 50)], pool, {tuple(strategies[0]["args"])}, 6)
+        self.assertGreaterEqual(len(out), 2)
+        for o in out:
+            self.assertIn("--dpi-desync-fake-quic=" + root + os.sep + "bin\\" + "quic_initial_www_google_com.bin", o)
 
 
 class DnsTests(unittest.TestCase):
@@ -203,11 +298,11 @@ class TunerFlowTest(unittest.TestCase):
         def fake_measure(resolved, timeout=6.0, workers=24):
             args = self.current
             quality = 0
-            if any(a.startswith("--dpi-desync=") and "fakedsplit" in a for a in args):
-                quality += 3
-            if "--dpi-desync-fooling=ts" in args:
-                quality += 3
-            if "--dpi-desync-repeats=8" in args:
+            if any(a.startswith("--lua-desync=hostfakesplit") for a in args):
+                quality += 4
+            if any("tcp_ts=-600000" in a for a in args):
+                quality += 2
+            if any("repeats=8" in a for a in args):
                 quality += 2
             labels = probe.all_hosts() + [l for l, _ in probe.TG_DC]
             res = {}
@@ -233,7 +328,7 @@ class TunerFlowTest(unittest.TestCase):
         self.assertTrue(detached)
         self.assertEqual(args, cfg["best"]["args"])
         # ALT лучше базового
-        self.assertTrue(any("fakedsplit" in a for a in cfg["best"]["args"]) or cfg["best"]["name"].startswith("gen"))
+        self.assertTrue(any("hostfakesplit" in a for a in cfg["best"]["args"]))
         self.assertTrue(cfg["top"])
 
     def test_problem_button(self):
@@ -243,7 +338,7 @@ class TunerFlowTest(unittest.TestCase):
 
         def fake_problem(kind, resolved):
             calls.append(kind)
-            good = any("fakedsplit" in a for a in self.current)
+            good = any("hostfakesplit" in a for a in self.current)
             return dict(ok=95 if good else 60, median=80 if good else 400, p90=120 if good else 900, stalls=0 if good else 3,
                         mbps=12.0 if good else 2.0)
         probe.probe_problem = fake_problem

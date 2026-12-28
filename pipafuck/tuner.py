@@ -175,9 +175,12 @@ class Tuner:
     def tune(self, full=True):
         root = self._prepare()
         cfg = config.load()
-        strategies = bundle.load_strategies(root)
+        errors = []
+        strategies = bundle.load_strategies(root, errors)
+        for e in errors[:6]:
+            self.log("Пресет пропущен — %s" % e)
         if not strategies:
-            raise RuntimeError("В пакете не найдено ни одного пресета general*.bat")
+            raise RuntimeError("Не удалось разобрать ни один пресет general*.bat. %s" % ("; ".join(errors[:3]) or ""))
         self.log("Найдено пресетов: %d" % len(strategies))
         best_cfg = cfg.get("best")
         if not full and cfg.get("top"):
@@ -216,7 +219,7 @@ class Tuner:
                 continue
             stage1.append({"name": s["name"], "args": s["args"], "dns": base_dns, "m": m})
         if not stage1:
-            raise RuntimeError("winws.exe не запускается: проверьте права администратора и антивирус (WinDivert)")
+            raise RuntimeError("Движок (winws2.exe) не запускается: проверьте права администратора и антивирус (WinDivert)")
         reach = probe.reach_of([m0] + [e["m"] for e in stage1])
         ranked = self._rank(stage1, reach)
         self.log("Лучшая на этапе 1: %s — %d%% (%s)" % (ranked[0]["name"], ranked[0]["total"], fmt_groups(ranked[0]["per"])))

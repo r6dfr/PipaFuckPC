@@ -41,22 +41,38 @@ def is_admin():
 
 # ---------------------------------------------------------------- winws.exe
 
+ENGINE_NAMES = ("winws2.exe", "winws.exe")
+
+
+def engine_exe(root):
+    for name in ENGINE_NAMES:
+        p = os.path.join(root, "bin", name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def winws_running():
     if not IS_WIN:
         return False
-    _rc, out = run(["tasklist", "/FI", "IMAGENAME eq winws.exe", "/NH"])
-    return "winws.exe" in out.lower()
+    _rc, out = run(["tasklist", "/NH"])
+    low = out.lower()
+    return any(name in low for name in ENGINE_NAMES)
 
 
 def kill_winws():
     if IS_WIN:
-        run(["taskkill", "/F", "/IM", "winws.exe", "/T"])
+        for name in ENGINE_NAMES:
+            run(["taskkill", "/F", "/IM", name, "/T"])
+        run(["sc", "stop", "WinDivert"])   # освобождаем драйвер перехвата, как это делает service.bat
         time.sleep(0.6)
 
 
 def start_winws(root, args, detached=False, settle=2.2):
-    """Запускает winws.exe. Возвращает Popen или None, если процесс сразу завершился (ошибка аргументов/драйвера)."""
-    exe = os.path.join(root, "bin", "winws.exe")
+    """Запускает winws2.exe/winws.exe. Popen или None, если процесс сразу завершился (ошибка аргументов/драйвера)."""
+    exe = engine_exe(root)
+    if exe is None:
+        return None
     flags = (DETACHED_PROCESS | CREATE_NO_WINDOW) if (detached and IS_WIN) else _flags()
     try:
         proc = subprocess.Popen([exe] + list(args), cwd=os.path.join(root, "bin"), creationflags=flags,

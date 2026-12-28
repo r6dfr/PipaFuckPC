@@ -188,7 +188,7 @@ class App:
             self.tuner.log("Обход выключен")
         elif config.load().get("best"):
             ok = self.tuner.start_best()
-            self.tuner.log("Обход включён" if ok else "Не удалось запустить winws.exe (права администратора? антивирус?)")
+            self.tuner.log("Обход включён" if ok else "Не удалось запустить winws2.exe (права администратора? антивирус?)")
         else:
             messagebox.showinfo(APP_NAME, "Сначала нажмите «Подобрать (быстро)» или «Полный перебор».")
 
