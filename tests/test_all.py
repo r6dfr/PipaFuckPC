@@ -13,7 +13,7 @@ TMP = tempfile.mkdtemp()
 os.environ["LOCALAPPDATA"] = TMP
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pipafuck import bundle, config, genome, probe, tgproxy, tuner, winws  # noqa: E402
+from pipafuck import bundle, config, genome, knowledge, probe, tgproxy, tuner, winws  # noqa: E402
 
 GENERAL = r'''@echo off
 chcp 65001 > nul
@@ -76,12 +76,32 @@ start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-
 '''
 
 
+def bind53(case):
+    """UDP-порт 53 на localhost; предыдущий тестовый сервер освобождает его не мгновенно — ждём."""
+    deadline = time.time() + 8
+    while True:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            srv.bind(("127.0.0.1", 53))
+            return srv
+        except PermissionError:
+            srv.close()
+            case.skipTest("нет прав на порт 53")
+        except OSError:
+            srv.close()
+            if time.time() > deadline:
+                raise
+            time.sleep(0.3)
+
+
 def make_bundle():
     root = os.path.join(TMP, "zapret", "v1")
     os.makedirs(os.path.join(root, "bin"), exist_ok=True)
     os.makedirs(os.path.join(root, "lists"), exist_ok=True)
     open(os.path.join(root, "bin", "winws2.exe"), "wb").write(b"MZ")
     os.makedirs(os.path.join(root, "lua"), exist_ok=True)
+    for name in ("blobs.lua", "zapret-lib.lua", "zapret-antidpi.lua", "wssize-compensate.lua", "wssize-retry.lua"):
+        open(os.path.join(root, "lua", name), "w").close()
     open(os.path.join(root, "lists", "list-general.txt"), "w").write("youtube.com\n")
     open(os.path.join(root, "lists", "ipset-all.txt"), "w").write("203.0.113.113/32\n")   # режим «none»
     for f in os.listdir(root):                       # каждый тест начинает с чистого набора пресетов
@@ -291,11 +311,7 @@ class GenomeTests(unittest.TestCase):
 
 class DnsTests(unittest.TestCase):
     def test_dns_query_against_fake_server(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            srv.bind(("127.0.0.1", 53))
-        except PermissionError:
-            self.skipTest("нет прав на порт 53")
+        srv = bind53(self)
         srv.settimeout(3)
 
         def serve():
@@ -444,6 +460,241 @@ class TelegramTests(unittest.TestCase):
         self.assertTrue(tgproxy.exe_path().endswith("TgWsProxy_windows.exe"))
 
 
+class SmartMeasureTests(unittest.TestCase):
+    def test_group_scores_partial_and_weights(self):
+        m = {"www.youtube.com": (True, 10), "i.ytimg.com": (True, 20), "discord.com": (False, 0), "x.com": (True, 5)}
+        reach = probe.reach_of([m])
+        per, total, ms = probe.group_scores(m, reach)
+        self.assertEqual(per["youtube"], 100)
+        self.assertIsNone(per["telegram"])                      # не измерялась — не учитывается
+        self.assertLess(per["discord"], 100)
+        w = dict(probe.WEIGHTS, discord=0)                      # пользователь снял «Discord» — группа не влияет
+        per2, total2, _ = probe.group_scores(m, reach, w)
+        self.assertIsNone(per2["discord"])
+        self.assertGreater(total2, total)
+
+    def test_repeated_measure_is_strict(self):
+        calls = []
+
+        def flaky(resolved, timeout=6.0, workers=24, hosts=None):
+            calls.append(1)
+            n = len(calls)
+            return {"a.com": (True, 10), "b.com": (n == 1, 10)}          # b открылся только в первый раз
+        old = probe.measure
+        probe.measure = flaky
+        try:
+            out = probe.measure_repeated({}, 2, hosts=["a.com", "b.com"])
+        finally:
+            probe.measure = old
+        self.assertTrue(out["a.com"][0])
+        self.assertFalse(out["b.com"][0])                          # нестабильное считается провалом
+
+    def test_repeated_measure_skips_second_pass_for_hopeless(self):
+        calls = []
+
+        def bad(resolved, timeout=6.0, workers=24, hosts=None):
+            calls.append(1)
+            return {h: (False, 0) for h in hosts}
+        old = probe.measure
+        probe.measure = bad
+        try:
+            probe.measure_repeated({}, 2, hosts=["a.com", "b.com", "c.com"])
+        finally:
+            probe.measure = old
+        self.assertEqual(len(calls), 1)
+
+    def test_screen_hosts_follow_priorities(self):
+        w = dict(probe.WEIGHTS, discord=0, other=0)
+        hs = probe.screen_hosts(w)
+        self.assertIn("www.youtube.com", hs)
+        self.assertNotIn("discord.com", hs)
+        self.assertNotIn("x.com", hs)
+        self.assertLess(len(probe.screen_hosts()), len(probe.full_hosts()))
+
+
+class DnsHijackTests(unittest.TestCase):
+    def _serve(self, mode):
+        srv = bind53(self)
+        srv.settimeout(1.0)
+
+        def serve():
+            while True:
+                try:
+                    data, addr = srv.recvfrom(512)
+                except Exception:
+                    return
+                name = b""
+                i = 12
+                while data[i]:
+                    name += data[i + 1:i + 1 + data[i]] + b"."
+                    i += data[i] + 1
+                q = data[12:]
+                if name.startswith(b"nx") and mode == "honest":
+                    resp = data[:2] + b"\x81\x83" + data[4:6] + b"\x00\x00\x00\x00\x00\x00" + q       # NXDOMAIN
+                else:
+                    resp = data[:2] + b"\x81\x80" + data[4:6] + b"\x00\x01\x00\x00\x00\x00" + q
+                    resp += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + bytes([142, 250, 74, 14])
+                srv.sendto(resp, addr)
+        threading.Thread(target=serve, daemon=True).start()
+        return srv
+
+    def test_honest_resolver_passes_hijacker_rejected(self):
+        srv = self._serve("honest")
+        try:
+            self.assertIsNotNone(probe._dns_score("127.0.0.1"))
+        finally:
+            srv.close()
+        time.sleep(0.2)
+        srv = self._serve("hijack")
+        try:
+            self.assertIsNone(probe._dns_score("127.0.0.1"))       # вернул IP для несуществующего домена
+        finally:
+            srv.close()
+
+    def test_dns_list_is_large_and_clean(self):
+        c = probe.DNS_CANDIDATES
+        self.assertGreaterEqual(len(c), 60)
+        self.assertEqual(len(c), len(set(c)))
+        self.assertFalse(any(probe.is_excluded(x) for x in c))
+
+
+class KnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        knowledge.reset()
+
+    def test_history_survives_bundle_update(self):
+        old_root, new_root = "C:\\PD\\zapret\\1.0", "C:\\PD\\zapret\\2.0"
+        args = ["--lua-init=@" + old_root + "\\lua\\a.lua", "--filter-tcp=443", "--lua-desync=multisplit:pos=1"]
+        knowledge.record("net1", "Home", old_root, [{"name": "general", "args": args, "total": 91, "dns": "1.1.1.1"}], [args])
+        h = knowledge.history("net1", new_root)
+        self.assertEqual(h[0]["args"][0], "--lua-init=@" + new_root + "\\lua\\a.lua")     # путь переехал на новую версию
+        self.assertEqual(h[0]["total"], 91)
+        self.assertIn(knowledge.arg_hash(args, old_root), knowledge.tried_hashes("net1"))
+        self.assertEqual(knowledge.arg_hash(args, old_root), knowledge.arg_hash([a.replace(old_root, new_root) for a in args], new_root))
+
+    def test_networks_are_separate(self):
+        knowledge.record("A", "A", "", [{"name": "x", "args": ["--a"], "total": 50}], [["--a"]])
+        self.assertEqual(knowledge.history("B", ""), [])
+        self.assertEqual(knowledge.tried_hashes("B"), set())
+
+    def test_gene_bank_learns_and_resets(self):
+        args = ["--filter-tcp=443", "--lua-desync=hostfakesplit:host=www.google.com", "--out-range=-d8"]
+        knowledge.record("n", "n", "", [{"name": "g", "args": args, "total": 90}], [args])
+        means = knowledge.gene_means()
+        self.assertAlmostEqual(means["--lua-desync=hostfakesplit:host=www.google.com"], 90.0)
+        self.assertIn("--out-range=-d8", means)
+        knowledge.reset()
+        self.assertEqual(knowledge.gene_means(), {})
+
+
+class SmartGenomeTests(unittest.TestCase):
+    def _profiles(self):
+        root = make_bundle()
+        return root, bundle.load_strategies(root)
+
+    def test_focus_targets_named_block(self):
+        args = ["--wf-tcp-out=443", "--name=Discord", "--filter-tcp=443", "--lua-desync=multisplit:pos=1:seqovl=500",
+                "--new", "--name=Youtube", "--filter-tcp=443", "--lua-desync=multisplit:pos=1:seqovl=600"]
+        pool = genome.build_pool([{"args": args}])
+        rnd = __import__("random").Random(3)
+        changed_discord = changed_yt = 0
+        for _ in range(60):
+            child = genome.mutate(args, pool, rnd, focus="youtube")
+            if not child:
+                continue
+            bl = genome.blocks(child)
+            ob = genome.blocks(args)
+            changed_discord += bl[1] != ob[1]
+            changed_yt += bl[2] != ob[2]
+        self.assertEqual(changed_discord, 0)
+        self.assertGreater(changed_yt, 10)
+
+    def test_gene_bank_biases_choice(self):
+        args = ["--filter-tcp=443", "--lua-desync=multisplit:pos=1", "--lua-desync=fake:blob=x:repeats=6"]
+        bank = {"--lua-desync=fake:blob=x:repeats=6": 95.0, "--lua-desync=multisplit:pos=1": 5.0}
+        pool = genome.build_pool([{"args": args}], bank)
+        rnd = __import__("random").Random(1)
+        picks = [genome._pick_token(pool, rnd) for _ in range(400)]
+        self.assertGreater(picks.count("--lua-desync=fake:blob=x:repeats=6"), picks.count("--lua-desync=multisplit:pos=1") * 5)
+
+    def test_tried_hashes_never_regenerated(self):
+        root, strategies = self._profiles()
+        pool = genome.build_pool(strategies)
+        hasher = lambda a: knowledge.arg_hash(a, root)
+        first = genome.generate([(strategies[0]["args"], 50)], pool, set(), 20, tried_hashes=set(), hasher=hasher)
+        self.assertGreaterEqual(len(first), 8)
+        second = genome.generate([(strategies[0]["args"], 50)], pool, set(), 20,
+                                 tried_hashes={hasher(a) for a in first}, hasher=hasher)
+        self.assertFalse({hasher(a) for a in first} & {hasher(a) for a in second})
+
+    def test_args_usable_detects_stale_bundle(self):
+        root, strategies = self._profiles()
+        os.makedirs(os.path.join(root, "lua"), exist_ok=True)
+        open(os.path.join(root, "lua", "blobs.lua"), "w").write("")
+        self.assertTrue(tuner.args_usable(["--lua-init=@" + os.path.join(root, "lua", "blobs.lua")]))
+        self.assertFalse(tuner.args_usable(["--lua-init=@" + os.path.join(root, "lua", "gone.lua")]))
+
+
+class SitesTests(unittest.TestCase):
+    def test_normalize_domain(self):
+        n = bundle.normalize_domain
+        self.assertEqual(n("https://www.Example.com/path?x=1"), "example.com")
+        self.assertEqual(n("  Sub.Example.co.uk:8443/a "), "sub.example.co.uk")
+        self.assertEqual(n("пример.рф"), "xn--e1afmkfd.xn--p1ai")
+        for bad in ("", "localhost", "no spaces here", "http://", "a..b", "-bad.com"):
+            self.assertIsNone(n(bad), bad)
+
+    def test_user_site_add_remove(self):
+        root = os.path.join(TMP, "sites1")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        self.assertTrue(bundle.add_user_site(root, "example.com"))
+        self.assertFalse(bundle.add_user_site(root, "Example.com"))
+        self.assertEqual(open(os.path.join(root, "lists", "list-general-user.txt")).read().split().count("example.com"), 1)
+        self.assertTrue(bundle.remove_user_site(root, "example.com"))
+        self.assertIn("domain.example.abc", open(os.path.join(root, "lists", "list-general-user.txt")).read())
+
+    def test_ipset_modes_roundtrip(self):
+        root = os.path.join(TMP, "sites2")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        p = os.path.join(root, "lists", "ipset-all.txt")
+        open(p, "w").write("1.2.3.0/24\n5.6.7.0/24\n")
+        self.assertEqual(bundle.ipset_mode(root), "loaded")
+        self.assertEqual(bundle.set_ipset_mode(root, "any"), "any")
+        self.assertEqual(open(p).read(), "")
+        self.assertEqual(bundle.set_ipset_mode(root, "none"), "none")
+        self.assertEqual(bundle.set_ipset_mode(root, "loaded"), "loaded")
+        self.assertIn("5.6.7.0/24", open(p).read())
+
+    def test_add_site_flow_reports_before_after(self):
+        root = make_bundle()
+        config.save(dict(config.DEFAULTS, bundle_root=root, best={"name": "x", "args": ["--a"], "dns": "1.1.1.1"}))
+        state = {"running": True}
+        winws.winws_running = lambda: state["running"]
+        winws.kill_winws = lambda: state.update(running=False)
+        winws.start_winws = lambda r, a, detached=False, settle=0: (state.update(running=True) or FakeProc())
+        listed = lambda: "blocked-site.com" in open(os.path.join(root, "lists", "list-general-user.txt")).read()
+        probe.check_hosts = lambda dns, hosts, timeout=6.0: {h: listed() for h in hosts}
+        t = tuner.Tuner()
+        t.add_site("https://www.Blocked-Site.com/page")
+        self.assertIn("теперь открывается", config.load()["last_status"])
+        t.remove_site("blocked-site.com")
+        self.assertFalse(listed())
+
+    def test_all_sites_mode_reports_counts(self):
+        root = make_bundle()
+        config.save(dict(config.DEFAULTS, bundle_root=root, best={"name": "x", "args": ["--a"], "dns": "1.1.1.1"}))
+        winws.winws_running = lambda: True
+        winws.kill_winws = lambda: None
+        winws.start_winws = lambda r, a, detached=False, settle=0: FakeProc()
+        probe.check_hosts = lambda dns, hosts, timeout=6.0: {h: (bundle.ipset_mode(root) == "any" or i < 4) for i, h in enumerate(hosts)}
+        t = tuner.Tuner()
+        t.set_all_sites(True)
+        self.assertEqual(bundle.ipset_mode(root), "any")
+        self.assertIn("4 → %d" % len(probe.FOREIGN_SAMPLE), config.load()["last_status"])
+        t.set_all_sites(False)
+        self.assertEqual(bundle.ipset_mode(root), "none")
+
+
 class FakeProc:
     pass
 
@@ -472,7 +723,7 @@ class TunerFlowTest(unittest.TestCase):
         probe.dns_rank = lambda cur=(): [("1.1.1.1", 20), ("8.8.8.8", 25), ("9.9.9.9", 30)]
         probe.resolve_many = lambda d, hosts: {h: "10.%d.0.1" % (i % 200 + 1) for i, h in enumerate(hosts)}
 
-        def fake_measure(resolved, timeout=6.0, workers=24):
+        def fake_measure(resolved, timeout=6.0, workers=24, hosts=None):
             args = self.current
             quality = 0
             if any(a.startswith("--lua-desync=hostfakesplit") for a in args):
@@ -481,14 +732,10 @@ class TunerFlowTest(unittest.TestCase):
                 quality += 2
             if any("repeats=8" in a for a in args):
                 quality += 2
-            labels = probe.all_hosts()
-            res = {}
-            for i, l in enumerate(labels):
-                ok = bool(args) and (i % 10) < quality + 1
-                res[l] = (ok, 50 + i)
-            if self.current == []:
-                res = {l: (False, 0) for l in labels}
-            return res
+            labels = hosts if hosts is not None else probe.all_hosts()
+            if not self.current:
+                return {l: (False, 0) for l in labels}
+            return {l: ((i % 10) < quality + 1, 50 + i) for i, l in enumerate(labels)}
         probe.measure = fake_measure
         tuner.EVO_PER_ROUND = 12
 
@@ -507,6 +754,32 @@ class TunerFlowTest(unittest.TestCase):
         # ALT лучше базового
         self.assertTrue(any("hostfakesplit" in a for a in cfg["best"]["args"]))
         self.assertTrue(cfg["top"])
+
+    def test_second_run_uses_memory_and_always_explores_new(self):
+        knowledge.reset()
+        t1 = tuner.Tuner()
+        t1.tune(True)
+        net = winws.network_id()[0]
+        tried1 = knowledge.tried_hashes(net)
+        self.assertGreater(len(tried1), 8)
+        self.assertTrue(knowledge.history(net, self.root))
+        self.assertTrue(knowledge.gene_means())
+
+        t2 = tuner.Tuner()
+        t2.tune(False)                                         # быстрый подбор: память + новые стратегии
+        log = "\n".join(t2.log_lines)
+        self.assertIn("Прежние настройки", log)
+        self.assertIn("Придумано новых стратегий", log)       # даже при рабочей прежней настройке — исследуем новое
+        tried2 = knowledge.tried_hashes(net)
+        self.assertGreater(len(tried2), len(tried1))          # проверено то, чего раньше не было
+        self.assertIn("ПРИМЕНЕНО", config.load()["last_status"])
+
+    def test_priorities_exclude_group_from_scoring(self):
+        config.update(prio={"youtube": True, "telegram": False, "discord": False, "other": False})
+        t = tuner.Tuner()
+        t.tune(False)
+        self.assertNotIn("Discord", config.load()["last_status"])
+        self.assertIn("YouTube", config.load()["last_status"])
 
     def test_problem_button(self):
         t = tuner.Tuner()

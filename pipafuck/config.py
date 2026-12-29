@@ -17,6 +17,8 @@ DEFAULTS = {
     "last_status": "",
     "last_matrix": "",
     "autostart": False,
+    "prio": {"youtube": True, "telegram": True, "discord": True, "other": True},   # что важно при подборе
+    "my_sites": [],
 }
 
 

@@ -62,6 +62,35 @@ def _is_tcp_desync(b):
     return any(t.startswith(LUA) or t.startswith("--dpi-desync=") for t in b)
 
 
+def gene_tokens(args):
+    """Параметры TCP-блоков с десинхронизацией (для банка генов): --lua-desync=…, --out-range=…, --in-range=…."""
+    out = []
+    for b in blocks(args):
+        if _is_tcp_desync(b):
+            out += [t for t in b if t.startswith(LUA) or t.startswith(RANGE_KEYS)]
+    return out
+
+
+GROUP_KEYS = {"youtube": ("youtube", "googlevideo", "google", "yt"),
+              "discord": ("discord",),
+              "telegram": ("telegram", "tg"),
+              "other": ()}
+
+
+def block_name(b):
+    for t in b:
+        if t.startswith("--name="):
+            return t[7:].strip('"').lower()
+    return ""
+
+
+def _matches_focus(b, focus):
+    name = block_name(b)
+    if focus == "other":                 # общий профиль: без имени или с нейтральным именем
+        return not any(k in name for g, ks in GROUP_KEYS.items() if g != "other" for k in ks)
+    return any(k in name for k in GROUP_KEYS.get(focus, ()))
+
+
 # ---------------------------------------------------------------- пулы значений
 
 def parse_lua(tok):
@@ -81,26 +110,43 @@ def build_lua(func, params):
     return LUA + ":".join([func] + [k if v is None else "%s=%s" % (k, v) for k, v in params])
 
 
-def build_pool(strategies):
-    pool = {"tokens": set(), "params": {}, "ranges": set(), "old": {}}
+def _add_token(pool, t):
+    if t.startswith(LUA):
+        pool["tokens"].add(t)
+        func, params = parse_lua(t)
+        for k, v in params:
+            if v is not None:
+                pool["params"].setdefault((func, k), set()).add(v)
+    elif t.startswith(RANGE_KEYS):
+        pool["ranges"].add(t)
+
+
+def build_pool(strategies, bank=None):
+    """Пул значений из пресетов + банк генов прошлых запусков (bank: {параметр: средняя оценка})."""
+    pool = {"tokens": set(), "params": {}, "ranges": set(), "old": {}, "tw": {}}
     for s in strategies:
         for b in blocks(s["args"]):
             if not _is_tcp_desync(b):
                 continue
             for t in b:
-                if t.startswith(LUA):
-                    pool["tokens"].add(t)
-                    func, params = parse_lua(t)
-                    for k, v in params:
-                        if v is not None:
-                            pool["params"].setdefault((func, k), set()).add(v)
-                elif t.startswith(RANGE_KEYS):
-                    pool["ranges"].add(t)
+                if t.startswith(LUA) or t.startswith(RANGE_KEYS):
+                    _add_token(pool, t)
                 else:
                     k, v = kv(t)
                     if v is not None and k.startswith("--dpi-desync") and k not in OLD_SKIP:
                         pool["old"].setdefault(k, set()).add(v)
+    for tok, mean in (bank or {}).items():          # проверенные ранее параметры, с весом по успешности
+        _add_token(pool, tok)
+        pool["tw"][tok] = (mean + 5.0) ** 2
     return pool
+
+
+def _pick_token(pool, rnd):
+    toks = sorted(pool["tokens"])
+    if not toks:
+        return None
+    tw = pool.get("tw") or {}
+    return rnd.choices(toks, weights=[tw.get(t, 3025.0) for t in toks])[0]    # 3025 = (50+5)^2 — нейтральный приор
 
 
 # ---------------------------------------------------------------- мутации
@@ -142,13 +188,26 @@ def _mutate_block_lua(b, pool, rnd):
     if not luas:
         return
     op = rnd.random()
+    if op < 0.12 and pool["tokens"]:                         # «прыжок»: собрать вызовы блока заново из пула
+        fresh = []
+        for _ in range(rnd.choice([1, 2, 2, 3])):
+            t = _pick_token(pool, rnd)
+            if t and t not in fresh:
+                fresh.append(t)
+        first = luas[0]
+        for i in reversed(luas):
+            b.pop(i)
+        for k, t in enumerate(fresh):
+            b.insert(first + k, t)
+        return
+    op = rnd.random()
     if op < 0.5:                                            # изменить параметры одного вызова
         i = rnd.choice(luas)
         b[i] = _mutate_lua_token(b[i], pool, rnd)
     elif op < 0.65 and pool["tokens"]:                      # подменить вызов целиком на известный из другого пресета
-        b[rnd.choice(luas)] = rnd.choice(sorted(pool["tokens"]))
+        b[rnd.choice(luas)] = _pick_token(pool, rnd)
     elif op < 0.8 and pool["tokens"] and len(luas) < 4:     # добавить ещё один известный вызов
-        b.insert(rnd.choice(luas) + rnd.choice([0, 1]), rnd.choice(sorted(pool["tokens"])))
+        b.insert(rnd.choice(luas) + rnd.choice([0, 1]), _pick_token(pool, rnd))
     elif op < 0.9 and len(luas) > 1:                        # убрать один вызов
         b.pop(rnd.choice(luas))
     elif pool["ranges"]:                                    # окно пакетов (--out-range / --in-range)
@@ -188,13 +247,16 @@ def _mutate_block_old(b, pool, rnd):
             b.pop(rnd.choice(opt))
 
 
-def mutate(args, pool, rnd=random):
+def mutate(args, pool, rnd=random, focus=None):
     bl = [list(b) for b in blocks(args)]
     idx = [i for i, b in enumerate(bl) if _is_tcp_desync(b)]
     if not idx:
         return None
     # блоки с портом 443 важнее (YouTube/общий список)
     pref = [i for i in idx if "443" in (_tcp_ports(bl[i]) or "")] or idx
+    if focus:                                       # целимся в блоки группы, которая просаживает результат
+        focused = [i for i in idx if _matches_focus(bl[i], focus)]
+        pref = focused or pref
     for _ in range(rnd.choice([1, 1, 2, 3])):
         b = bl[rnd.choice(pref)]
         if any(t.startswith(LUA) for t in b):
@@ -204,19 +266,24 @@ def mutate(args, pool, rnd=random):
     return join(bl)
 
 
-def generate(parents, pool, tried, n, rnd=random):
-    """parents: [(args, вес)] → до n новых уникальных наборов аргументов."""
+def generate(parents, pool, tried, n, rnd=random, focus=None, tried_hashes=(), hasher=None):
+    """parents: [(args, вес)] → до n новых уникальных наборов аргументов.
+    tried — множество кортежей аргументов; tried_hashes + hasher(args) — память прошлых запусков."""
     out, seen = [], set(tried)
+    hashes = set(tried_hashes)
     weights = [max(1, w) ** 2 for _a, w in parents]
     attempts = 0
-    while len(out) < n and attempts < n * 40 and parents:
+    while len(out) < n and attempts < n * 60 and parents:
         attempts += 1
         parent = rnd.choices(parents, weights=weights)[0][0]
-        child = mutate(parent, pool, rnd)
+        child = mutate(parent, pool, rnd, focus)
         if child is None:
             continue
         key = tuple(child)
-        if key not in seen:
-            seen.add(key)
-            out.append(child)
+        if key in seen or (hasher and hasher(child) in hashes):
+            continue
+        seen.add(key)
+        if hasher:
+            hashes.add(hasher(child))
+        out.append(child)
     return out

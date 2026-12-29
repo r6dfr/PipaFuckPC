@@ -326,6 +326,82 @@ def ensure_telegram_rules(root, enabled):
             _write_lines(ipset, cur)
 
 
+_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?)+$")
+
+
+def normalize_domain(text):
+    """'https://www.Example.com/path?x=1' -> 'example.com'; None, если это не домен."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", t)
+    t = re.split(r"[/?#:\s]", t, 1)[0].strip(".")
+    if t.startswith("www."):
+        t = t[4:]          # хост-лист zapret охватывает и поддомены
+    try:
+        t = t.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return t if _DOMAIN_RE.match(t) else None
+
+
+def _user_list_path(root):
+    return os.path.join(root, "lists", "list-general-user.txt")
+
+
+def add_user_site(root, domain):
+    ensure_user_lists(root)
+    lines = _read_lines(_user_list_path(root))
+    if domain.lower() in [l.strip().lower() for l in lines]:
+        return False
+    _write_lines(_user_list_path(root), lines + [domain])
+    return True
+
+
+def remove_user_site(root, domain):
+    lines = _read_lines(_user_list_path(root))
+    kept = [l for l in lines if l.strip().lower() != domain.lower()]
+    if len(kept) == len(lines):
+        return False
+    if not any(l.strip() and not l.lstrip().startswith("#") for l in kept):
+        kept.append("domain.example.abc")           # файл не должен быть пустым
+    _write_lines(_user_list_path(root), kept)
+    return True
+
+
+NONE_IPSET = "203.0.113.113/32"
+
+
+def ipset_mode(root):
+    """none — IPset выключен (заглушка), any — обход для всех IP (пустой файл), loaded — реальный список."""
+    p = os.path.join(root, "lists", "ipset-all.txt")
+    if not os.path.isfile(p):
+        return "none"
+    cur = [l.strip() for l in _read_lines(p) if l.strip()]
+    if not cur:
+        return "any"
+    if cur == [NONE_IPSET]:
+        return "none"
+    return "loaded"
+
+
+def set_ipset_mode(root, mode):
+    """Как переключатель IPset в service.bat: any = пустой файл, none = заглушка, loaded = вернуть сохранённый список."""
+    p = os.path.join(root, "lists", "ipset-all.txt")
+    bak = p + ".pipafuck-backup"
+    if ipset_mode(root) == "loaded" and mode != "loaded" and not os.path.isfile(bak) and os.path.isfile(p):
+        shutil.copyfile(p, bak)                       # запоминаем настоящий список, чтобы можно было вернуть
+    if mode == "any":
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").close()                          # именно пустой файл
+    elif mode == "none":
+        _write_lines(p, [NONE_IPSET])
+    elif mode == "loaded":
+        if os.path.isfile(bak):
+            shutil.copyfile(bak, p)
+        else:
+            _write_lines(p, [NONE_IPSET])
+    return ipset_mode(root)
+
+
 def check_files(root):
     """Список проблем с файлами пакета (чаще всего WinDivert64.sys удаляет антивирус)."""
     bin_dir = os.path.join(root, "bin")

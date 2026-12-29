@@ -174,6 +174,24 @@ def start_service(name="zapret"):
     run(["sc", "start", name])
 
 
+# ---------------------------------------------------------------- отпечаток сети
+
+def network_id():
+    """(короткий_id, читаемое_имя): шлюз + имя сетевого профиля + адаптер. Для памяти подбора по сетям."""
+    import hashlib
+    label = "local"
+    if IS_WIN:
+        _rc, out = _ps("$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1; "
+                       "$p = Get-NetConnectionProfile -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                       "'{0}|{1}|{2}' -f $r.NextHop, $p.Name, $r.InterfaceAlias")
+        line = out.strip().splitlines()[-1] if out.strip() else ""
+        if line.count("|") == 2:
+            label = line
+    gw, name, alias = (label.split("|") + ["", ""])[:3]
+    shown = (name or alias or gw or "сеть").strip()
+    return hashlib.sha1(label.encode("utf-8", "replace")).hexdigest()[:10], shown
+
+
 # ---------------------------------------------------------------- DNS
 
 def _ps(script, timeout=30):

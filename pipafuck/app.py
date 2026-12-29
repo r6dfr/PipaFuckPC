@@ -5,7 +5,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, APP_VERSION, bundle, config, tgproxy, winws
+from . import APP_BUILD, APP_NAME, APP_VERSION, bundle, config, knowledge, probe, winws
 from .tuner import Tuner
 
 BG, PANEL, TEXT, MUTED = "#0B0614", "#150B2B", "#E9DDFF", "#B9A8DD"
@@ -24,7 +24,7 @@ def resource_path(rel):
 
 
 class RoundButton(tk.Canvas):
-    def __init__(self, master, text, command, style="normal", width=300, height=46, font=("Segoe UI", 11, "bold")):
+    def __init__(self, master, text, command, style="normal", width=300, height=42, font=("Segoe UI", 11, "bold")):
         super().__init__(master, width=width, height=height, bg=BG, highlightthickness=0, takefocus=1)
         self.command, self.w, self.h, self.font = command, width, height, font
         self.text, self.style, self.hover, self.enabled = text, style, False, True
@@ -72,10 +72,10 @@ class RoundButton(tk.Canvas):
 class App:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("%s v%s" % (APP_NAME, APP_VERSION))
+        self.root.title("%s v%s (сборка %s)" % (APP_NAME, APP_VERSION, APP_BUILD))
         self.root.configure(bg=BG)
-        self.root.geometry("1040x900")
-        self.root.minsize(960, 820)
+        self.root.geometry("1040x960")
+        self.root.minsize(960, 860)
         try:
             self.root.iconbitmap(resource_path(os.path.join("assets", "app.ico")))
         except Exception:  # noqa: BLE001
@@ -105,6 +105,20 @@ class App:
         self.prog_label = tk.Label(left, text="", bg=BG, fg=TEXT, wraplength=300, justify="left", font=("Segoe UI", 10))
         self.bar = ttk.Progressbar(left, style="Pipa.Horizontal.TProgressbar", length=300, mode="determinate", maximum=100)
 
+        prio_box = tk.Frame(left, bg=BG)
+        prio_box.pack(side="bottom", anchor="w", pady=(8, 0))
+        tk.Label(prio_box, text="Что важно при подборе:", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w")
+        prio = config.load().get("prio") or {}
+        self.prio_vars = {}
+        for g in probe.GROUPS:
+            v = tk.BooleanVar(value=prio.get(g, True))
+            self.prio_vars[g] = v
+            tk.Checkbutton(prio_box, text=probe.TITLES[g], variable=v, command=self.on_prio, bg=BG, fg=TEXT,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+                           font=("Segoe UI", 10)).pack(anchor="w")
+        RoundButton(left, "Забыть историю подбора", self.forget, "normal", width=300, height=38,
+                    font=("Segoe UI", 10, "bold")).pack(side="bottom", pady=(8, 0))
+
         right = tk.Frame(self.root, bg=BG)
         right.pack(side="left", fill="both", expand=True, padx=(12, 24), pady=18)
         grid = tk.Frame(right, bg=BG)
@@ -112,7 +126,7 @@ class App:
 
         def btn(r, c, text, cmd, style="normal", span=1, w=300):
             b = RoundButton(grid, text, cmd, style, width=w * span + (10 if span > 1 else 0))
-            b.grid(row=r, column=c, columnspan=span, padx=5, pady=5)
+            b.grid(row=r, column=c, columnspan=span, padx=5, pady=3)
             return b
 
         self.b_toggle = btn(0, 0, "Включить обход (натянуть)", self.toggle, "on", span=2, w=300)
@@ -134,20 +148,35 @@ class App:
         self.b_tg = btn(10, 0, "Telegram: включить прокси", lambda: self.job(self.tuner.tg_start), "on")
         btn(10, 1, "Telegram: выключить прокси", lambda: self.job(self.tuner.tg_stop))
         btn(11, 0, "Проверить доступ к Telegram", lambda: self.job(self.tuner.check_telegram), span=2)
+        tk.Label(grid, text="Свой сайт (домен, например example.com):", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10)).grid(row=12, column=0, columnspan=2, sticky="w", padx=8, pady=(10, 0))
+        self.site_var = tk.StringVar()
+        entry = tk.Entry(grid, textvariable=self.site_var, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat",
+                         font=("Segoe UI", 12), highlightthickness=2, highlightbackground="#3A1C7A", highlightcolor="#8A4BFF")
+        entry.grid(row=13, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 4), ipady=6)
+        entry.bind("<Return>", lambda e: self.add_site())
+        btn(14, 0, "Добавить сайт в обход", self.add_site, "accent")
+        btn(14, 1, "Убрать сайт из обхода", self.remove_site)
+        btn(15, 0, "Показать мои сайты", lambda: self.job(self.tuner.list_sites), span=2)
 
         self.auto_var = tk.BooleanVar(value=False)
+        self.all_var = tk.BooleanVar(value=False)
         opts = tk.Frame(right, bg=BG)
         opts.pack(anchor="w", padx=8, pady=(8, 0))
-        tk.Checkbutton(opts, text="Запускать обход при входе в Windows", variable=self.auto_var, command=self.on_auto,
-                       bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-                       font=("Segoe UI", 10)).pack(anchor="w")
+        for text, var, cmd in (("Запускать обход при входе в Windows", self.auto_var, self.on_auto),
+                               ("Обход для ВСЕХ сайтов (может ломать часть сервисов)", self.all_var, self.on_all)):
+            tk.Checkbutton(opts, text=text, variable=var, command=cmd, bg=BG, fg=TEXT, selectcolor=PANEL,
+                           activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10)).pack(anchor="w")
 
         self.admin_label = tk.Label(right, text="", bg=BG, fg="#FF6B6B", font=("Segoe UI", 10, "bold"))
         self.admin_label.pack(anchor="w", padx=8, pady=(6, 0))
-        self.log = tk.Text(right, height=11, bg=PANEL, fg=TEXT, relief="flat", font=("Consolas", 9), wrap="word")
+        self.log = tk.Text(right, height=6, bg=PANEL, fg=TEXT, relief="flat", font=("Consolas", 9), wrap="word")
         self.log.pack(fill="both", expand=True, padx=8, pady=(10, 0))
         self.log.configure(state="disabled")
         self._log_len = 0
+        root_dir = bundle.current_root()
+        if root_dir and bundle.ipset_mode(root_dir) == "any":
+            self.all_var.set(True)
         if not winws.is_admin():
             self.admin_label.configure(text="⚠ Запустите программу от имени администратора — без этого обход не работает.")
 
@@ -207,7 +236,45 @@ class App:
             if ok:
                 self.tuner.log("Обход включён")
         else:
-            messagebox.showinfo(APP_NAME, "Сначала нажмите «Подобрать (быстро)» или «Полный перебор».")
+            # первый запуск: рабочей стратегии ещё нет — подбираем её сами, без лишних кнопок
+            self.tuner.log("Первый запуск: подбираю стратегию автоматически (несколько минут)…")
+            self.job(self.tuner.tune, False)
+
+    def on_prio(self):
+        config.update(prio={g: bool(v.get()) for g, v in self.prio_vars.items()})
+        if not any(v.get() for v in self.prio_vars.values()):
+            for v in self.prio_vars.values():
+                v.set(True)
+            config.update(prio={g: True for g in self.prio_vars})
+            self.tuner.log("Нужно оставить хотя бы одну группу — включил все")
+
+    def forget(self):
+        if messagebox.askyesno(APP_NAME, "Стереть память подбора (какие стратегии проверялись и как сработали по каждой сети)? "
+                                         "Текущие настройки обхода сохранятся."):
+            knowledge.reset()
+            self.tuner.log("Память подбора очищена")
+
+    def add_site(self):
+        text = self.site_var.get()
+        if text.strip():
+            self.job(self.tuner.add_site, text)
+
+    def remove_site(self):
+        text = self.site_var.get()
+        if text.strip():
+            self.job(self.tuner.remove_site, text)
+
+    def on_all(self):
+        want = bool(self.all_var.get())
+        if want and not messagebox.askyesno(
+                APP_NAME, "Режим «все сайты» применяет обход ко всем соединениям, а не только к известным спискам. "
+                          "Это открывает больше зарубежных сайтов, но иногда ломает отдельные сервисы и игры.\n\n"
+                          "Приложение проверит набор зарубежных сайтов до и после и покажет разницу. Включить?"):
+            self.all_var.set(False)
+            return
+        if not self.tuner.run_job(self.tuner.set_all_sites, want):
+            self.all_var.set(not want)
+            messagebox.showinfo(APP_NAME, "Подбор уже идёт.")
 
     def on_auto(self):
         ok, out = (winws.autostart_enable() if self.auto_var.get() else winws.autostart_disable())
@@ -229,6 +296,10 @@ class App:
             lines.append("Стратегия: %s" % best["name"])
             lines.append("DNS: %s" % (best.get("dns") or "системный"))
         lines.append("Пакет zapret: %s" % (cfg.get("bundle_tag") or "не скачан (скачается при первом подборе)"))
+        if now - getattr(self, "_mem_ts", 0) > 10:
+            self._mem, self._mem_ts = knowledge.stats(), now
+        if self._mem["tried"]:
+            lines.append("Память подбора: %d стратегий проверено, %d параметров изучено" % (self._mem["tried"], self._mem["genes"]))
         lines.append("Последний подбор: %s" % (cfg.get("last_status") or "ещё не было"))
         if cfg.get("last_matrix"):
             lines.append("Лучшие варианты:\n%s" % cfg["last_matrix"])

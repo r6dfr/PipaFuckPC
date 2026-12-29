@@ -1,15 +1,18 @@
 """Подбор: пресеты Flowseal + генетический поиск новых стратегий + пары «стратегия × DNS» + донастройка под симптомы."""
 import os
-import random
 import threading
 import time
 
-from . import bundle, config, genome, probe, tgproxy, winws
+from . import bundle, config, genome, knowledge, probe, tgproxy, winws
 
 TARGET = 86
-MAX_ROUNDS = 6
-EVO_PER_ROUND = 10
-EVO_BUDGET_SEC = 15 * 60
+MAX_ROUNDS = 7
+EVO_PER_ROUND = 12
+EVO_BUDGET_SEC = 12 * 60
+EXPLORE_WARM = 4      # новых стратегий за запуск, если прежняя настройка ещё работает
+EXPLORE_QUICK = 8     # ... при быстром подборе
+EXPLORE_FULL = 14     # ... при полном переборе
+DEEP_TOP = 8          # сколько лучших после отсева проверять полным набором сайтов дважды
 
 
 class Cancelled(Exception):
@@ -17,7 +20,15 @@ class Cancelled(Exception):
 
 
 def fmt_groups(per):
-    return " · ".join("%s %d%%" % (probe.TITLES[g], per[g]) for g in probe.GROUPS)
+    return " · ".join("%s %d%%" % (probe.TITLES[g], per[g]) for g in probe.GROUPS if per.get(g) is not None)
+
+
+def args_usable(args):
+    """Аргументы ссылаются на lua-файлы, которые ещё существуют (после обновления пакета старые пути пропадают)."""
+    for t in args:
+        if t.startswith("--lua-init=@") and not os.path.isfile(t[len("--lua-init=@"):].replace("\\", os.sep)):
+            return False
+    return True
 
 
 class Tuner:
@@ -85,7 +96,6 @@ class Tuner:
             self.log("Скачиваю последний пакет zapret (Flowseal)…")
             root, tag = bundle.download_latest(lambda d, t: self.set_progress("Скачиваю пакет zapret…", d, t))
             self.log("Установлен пакет %s" % tag)
-        cfg = config.load()
         created = bundle.ensure_user_lists(root)
         if created:
             self.log("Созданы служебные списки (как делает service.bat): %s" % ", ".join(created))
@@ -182,26 +192,43 @@ class Tuner:
                 self.log("%s: не запустился (та же причина)" % name)
         return proc
 
-    def _measure_strategy(self, root, args, resolved, name="?"):
+    def _measure_strategy(self, root, args, resolved, name="?", hosts=None, repeat=1):
         proc = self._start_logged(root, args, name)
         if proc is None:
             return None
         try:
-            return probe.measure(resolved)
+            if repeat > 1:
+                return probe.measure_repeated(resolved, repeat, hosts=hosts)
+            return probe.measure(resolved, hosts=hosts)
         finally:
             winws.kill_winws()
 
     @staticmethod
-    def _rank(entries, reach):
-        """entries: [dict(name,args,dns,m)] → отсортированы лучшие первыми, у каждого добавлены per/total/ms."""
+    def _rank(entries, reach, weights=None):
+        """entries: [dict(name,args,dns,m)] → лучшие первыми; у каждого добавлены per/total/ms."""
         for e in entries:
-            e["per"], e["total"], e["ms"] = probe.group_scores(e["m"], reach)
+            e["per"], e["total"], e["ms"] = probe.group_scores(e["m"], reach, weights)
         return sorted(entries, key=lambda e: (-e["total"], e["ms"]))
+
+    def _weights(self):
+        prio = config.load().get("prio") or {}
+        return {g: (w if prio.get(g, True) else 0) for g, w in probe.WEIGHTS.items()}
+
+    @staticmethod
+    def _weakest_group(per, weights):
+        cand = [(v, g) for g, v in per.items() if v is not None and weights.get(g, 0) > 0]
+        if not cand:
+            return None
+        v, g = min(cand)
+        return g if v < 90 else None
 
     # ------------------------------------------------------------ основной подбор
     def tune(self, full=True):
+        """Ступени: прежние настройки (память сети) → отсев пресетов на коротком наборе сайтов → всегда новые
+        стратегии → глубокая проверка лучших (дважды, строго) → целевая эволюция под слабую группу → финал × DNS."""
         root = self._prepare()
         cfg = config.load()
+        weights = self._weights()
         errors = []
         strategies = bundle.load_strategies(root, errors)
         if bundle.IGNORED_VARS:
@@ -212,11 +239,12 @@ class Tuner:
         if not strategies:
             raise RuntimeError("Не удалось разобрать ни один пресет general*.bat. %s" % ("; ".join(errors[:3]) or ""))
         self.log("Найдено пресетов: %d" % len(strategies))
+
+        fp, net_label = winws.network_id()
+        hist = knowledge.history(fp, root, 5)
+        tried_h = knowledge.tried_hashes(fp)
+        self.log("Сеть «%s»: в памяти %d проверенных стратегий" % (net_label, len(tried_h)))
         best_cfg = cfg.get("best")
-        if not full and cfg.get("top"):
-            names = {t["name"] for t in cfg["top"]} | ({best_cfg["name"]} if best_cfg else set())
-            quick = [s for s in strategies if s["name"] in names]
-            strategies = quick or strategies
         self._check()
 
         iface, cur_dns, rank, servers = self._dns_context()
@@ -228,79 +256,123 @@ class Tuner:
             dns_list.append(base_dns)
         self._check()
 
-        hosts = probe.all_hosts()
+        hosts_full, hosts_screen = probe.full_hosts(weights), probe.screen_hosts(weights)
         self.set_progress("Резолвлю адреса…")
-        resolved = {d: probe.resolve_many(d, hosts) for d in dns_list}
-
+        resolved = {d: probe.resolve_many(d, probe.all_hosts()) for d in dns_list}
         self.set_progress("Замер без обхода…")
-        m0 = probe.measure(resolved[base_dns])
+        m0 = probe.measure(resolved[base_dns], hosts=hosts_full)
         self.log("Без обхода открывается %d из %d целей" % (sum(1 for ok, _ in m0.values() if ok), len(m0)))
         self._check()
 
-        # ---- этап 1: пресеты на одном DNS
-        stage1, tried = [], set()
-        for i, s in enumerate(strategies):
-            self._check()
-            self.set_progress("Стратегия %d из %d: %s" % (i + 1, len(strategies), s["name"]), i, len(strategies))
-            m = self._measure_strategy(root, s["args"], resolved[base_dns], s["name"])
-            tried.add(tuple(s["args"]))
-            if m is None:
-                continue
-            stage1.append({"name": s["name"], "args": s["args"], "dns": base_dns, "m": m, "bat": s.get("bat"), "ws": s.get("ws")})
-        if not stage1:
-            raise RuntimeError("Движок не запускается ни с одним пресетом. Последняя причина: %s. Проверьте права администратора и антивирус (WinDivert)." % (winws.LAST_ERROR or "неизвестна"))
-        reach = probe.reach_of([m0] + [e["m"] for e in stage1])
-        ranked = self._rank(stage1, reach)
-        self.log("Лучшая на этапе 1: %s — %d%% (%s)" % (ranked[0]["name"], ranked[0]["total"], fmt_groups(ranked[0]["per"])))
+        hasher = lambda a: knowledge.arg_hash(a, root)  # noqa: E731
+        pool = genome.build_pool(strategies, knowledge.gene_means())
+        tried, screened, deep_entries = set(), [], []
+        reach = lambda: probe.reach_of([m0] + [e["m"] for e in screened + deep_entries])  # noqa: E731
 
-        # ---- этап 1б: режимы YouTube WS (профиль для googlevideo) для трёх лучших пресетов
-        ws_tries = [e for e in ranked if e.get("bat")][:3]
-        for i, e in enumerate(ws_tries):
+        def screen(cands, title):
+            out = []
+            for i, c in enumerate(cands):
+                self._check()
+                self.set_progress("%s: %d из %d — %s" % (title, i + 1, len(cands), c["name"]), i, len(cands))
+                tried.add(tuple(c["args"]))
+                m = self._measure_strategy(root, c["args"], resolved[base_dns], c["name"], hosts=hosts_screen)
+                if m is not None:
+                    out.append(dict(c, dns=base_dns, m=m))
+            screened.extend(out)
+            return out
+
+        def deepen(cands, title, repeat=2):
+            out = []
+            for i, c in enumerate(cands):
+                self._check()
+                self.set_progress("%s: %d из %d — %s" % (title, i + 1, len(cands), c["name"]), i, len(cands))
+                tried.add(tuple(c["args"]))
+                m = self._measure_strategy(root, c["args"], resolved[base_dns], c["name"], hosts=hosts_full, repeat=repeat)
+                if m is not None:
+                    out.append({k: c.get(k) for k in ("name", "args", "bat", "ws")} | {"dns": base_dns, "m": m})
+            deep_entries.extend(out)
+            return out
+
+        def parents(n=6):
+            src = deep_entries or screened
+            return [(e["args"], e["total"]) for e in self._rank(list(src), reach(), weights)[:n]]
+
+        # ---- ступень 0: прежние настройки этой сети (память) — самый быстрый путь
+        warm, seen = [], set()
+        for h in ([best_cfg] if best_cfg else []) + hist:
+            if h and tuple(h["args"]) not in seen and args_usable(h["args"]):
+                seen.add(tuple(h["args"]))
+                warm.append({"name": h["name"], "args": h["args"], "bat": None, "ws": None})
+        warm = warm[:4]
+        warm_ok = False
+        if warm:
+            deepen(warm, "Проверяю прежние настройки")
+            top = self._rank(list(deep_entries), reach(), weights)
+            if top:
+                warm_ok = top[0]["total"] >= TARGET
+                self.log("Прежние настройки: лучшая %s — %d%%%s" % (
+                    top[0]["name"], top[0]["total"], " (достаточно, полный поиск не нужен)" if warm_ok and not full else ""))
+
+        # ---- ступень 1: отсев пресетов на коротком наборе сайтов
+        if full or not warm_ok:
+            screen(strategies, "Отсев пресетов")
+            if not screened and not deep_entries:
+                raise RuntimeError("Движок не запускается ни с одним пресетом. Последняя причина: %s. Проверьте права "
+                                   "администратора и антивирус (WinDivert)." % (winws.LAST_ERROR or "неизвестна"))
+            ranked = self._rank(list(screened), reach(), weights)
+            if ranked:
+                self.log("Лучшая после отсева: %s — %d%% (%s)" % (ranked[0]["name"], ranked[0]["total"], fmt_groups(ranked[0]["per"])))
+
+        # ---- ступень 2: ВСЕГДА новые стратегии (даже если обновлений пакета нет)
+        n_new = EXPLORE_FULL if full else (EXPLORE_WARM if warm_ok else EXPLORE_QUICK)
+        par = parents()
+        fresh = genome.generate(par, pool, tried, n_new, tried_hashes=tried_h, hasher=hasher) if par else []
+        if fresh:
+            self.log("Придумано новых стратегий: %d (ещё не проверялись в этой сети)" % len(fresh))
+            screen([{"name": "gen-" + hasher(a)[:6], "args": a, "bat": None, "ws": None} for a in fresh], "Новые стратегии")
+
+        # ---- ступень 3: глубокая проверка лучших (полный набор сайтов, дважды, строго)
+        done_args = {tuple(e["args"]) for e in deep_entries}
+        pending = [e for e in self._rank(list(screened), reach(), weights) if tuple(e["args"]) not in done_args]
+        deepen(pending[:(DEEP_TOP if (full or not warm_ok) else 4)], "Глубокая проверка")
+        if not deep_entries:
+            raise RuntimeError("Ни одна стратегия не прошла проверку (движок запускался, но сайты не открылись)")
+
+        # режимы YouTube WS (профиль googlevideo) для двух лучших пресетов
+        for e in [x for x in self._rank(list(deep_entries), reach(), weights) if x.get("bat")][:2]:
             for mode in [m for m in bundle.WS_MODES if m != e.get("ws")]:
                 self._check()
-                self.set_progress("YouTube WS: %s [%s]" % (e["name"], mode), i, len(ws_tries))
                 args = bundle.parse_bat(os.path.join(root, e["bat"]), root, None, mode)
                 if not args or tuple(args) in tried:
                     continue
-                tried.add(tuple(args))
-                m = self._measure_strategy(root, args, resolved[base_dns], "%s [%s]" % (e["name"], mode))
-                if m is not None:
-                    stage1.append({"name": "%s [%s]" % (e["name"].split(" [")[0], mode), "args": args, "dns": base_dns,
-                                   "m": m, "bat": e["bat"], "ws": mode})
-        reach = probe.reach_of([m0] + [e["m"] for e in stage1])
-        ranked = self._rank(stage1, reach)
+                deepen([{"name": "%s [%s]" % (e["name"].split(" [")[0], mode), "args": args, "bat": e["bat"], "ws": mode}],
+                       "YouTube WS", repeat=1)
 
-        # ---- этап 2 (раунды 2+): генетический поиск, если ниже цели
-        pool = genome.build_pool(strategies)
-        started = time.time()
-        rnd_no, stale, best_total = 1, 0, ranked[0]["total"]
-        allr = list(ranked)
-        while best_total < TARGET and rnd_no < MAX_ROUNDS and stale < 2 and time.time() - started < EVO_BUDGET_SEC:
+        # ---- ступень 4: целевая эволюция под самую слабую группу
+        rank_deep = lambda: self._rank(list(deep_entries), reach(), weights)  # noqa: E731
+        best_total, rnd_no, stale, t0 = rank_deep()[0]["total"], 1, 0, time.time()
+        while best_total < TARGET and rnd_no < MAX_ROUNDS and stale < 2 and time.time() - t0 < EVO_BUDGET_SEC:
             self._check()
             rnd_no += 1
-            parents = [(e["args"], e["total"]) for e in self._rank(allr, reach)[:6]]
-            fresh = genome.generate(parents, pool, tried, EVO_PER_ROUND)
+            top = rank_deep()[:6]
+            focus = self._weakest_group(top[0]["per"], weights)
+            fresh = genome.generate([(e["args"], e["total"]) for e in top], pool, tried, EVO_PER_ROUND, focus=focus,
+                                    tried_hashes=tried_h, hasher=hasher)
             if not fresh:
                 break
-            self.log("Раунд %d: лучшее %d%% < %d%% — придумываю %d новых стратегий" % (rnd_no, best_total, TARGET, len(fresh)))
-            batch = []
-            for i, args in enumerate(fresh):
-                self._check()
-                self.set_progress("Раунд %d (поиск): стратегия %d из %d" % (rnd_no, i + 1, len(fresh)), i, len(fresh))
-                tried.add(tuple(args))
-                m = self._measure_strategy(root, args, resolved[base_dns], "gen-%d-%d" % (rnd_no, i + 1))
-                if m is not None:
-                    batch.append({"name": "gen-%d-%d" % (rnd_no, i + 1), "args": args, "dns": base_dns, "m": m})
-            reach = probe.reach_of([m0] + [e["m"] for e in allr + batch])
-            allr = self._rank(allr + batch, reach)
-            nb = allr[0]["total"]
+            self.log("Раунд %d: лучшее %d%% < %d%% — %d новых стратегий%s" % (
+                rnd_no, best_total, TARGET, len(fresh), " (целимся в %s)" % probe.TITLES[focus] if focus else ""))
+            got = screen([{"name": "gen-" + hasher(a)[:6], "args": a, "bat": None, "ws": None} for a in fresh],
+                         "Раунд %d (поиск)" % rnd_no)
+            winners = self._rank(list(got), reach(), weights)[:3]
+            if winners:
+                deepen(winners, "Раунд %d (проверка)" % rnd_no)
+            nb = rank_deep()[0]["total"]
             stale = 0 if nb > best_total else stale + 1
             best_total = max(best_total, nb)
 
-        # ---- финал: лучшие × несколько DNS
-        finalists = allr[:3]
-        if best_cfg and all(f["args"] != best_cfg["args"] for f in finalists):
-            finalists.append({"name": best_cfg["name"], "args": best_cfg["args"], "dns": None, "m": {}})
+        # ---- ступень 5: финал — лучшие × DNS, строгие повторные замеры
+        finalists = rank_deep()[:3]
         dns_final = dns_list[:5]
         final = []
         for i, f in enumerate(finalists):
@@ -312,30 +384,128 @@ class Tuner:
             try:
                 for d in dns_final:
                     self._check()
-                    final.append({"name": f["name"], "args": f["args"], "dns": d, "m": probe.measure(resolved[d])})
+                    final.append({"name": f["name"], "args": f["args"], "bat": f.get("bat"), "ws": f.get("ws"), "dns": d,
+                                  "m": probe.measure_repeated(resolved[d], 2, hosts=hosts_full)})
             finally:
                 winws.kill_winws()
         if not final:
             raise RuntimeError("Финальная проверка не удалась")
-        reach = probe.reach_of([m0] + [e["m"] for e in allr + final])
-        final = self._rank(final, reach)
+        final = self._rank(final, reach(), weights)
         best = final[0]
 
-        top = []
-        for e in final + allr:
-            if e["name"] not in [t["name"] for t in top]:
+        # ---- память и итог
+        mem_entries = [{"name": e["name"], "args": e["args"], "total": e["total"], "dns": e.get("dns")}
+                       for e in (final[:5] + rank_deep()[:10])]
+        knowledge.record(fp, net_label, root, mem_entries, [list(a) for a in tried])
+        top, names = [], set()
+        for e in final + rank_deep():
+            if e["name"] not in names:
+                names.add(e["name"])
                 top.append({"name": e["name"], "args": e["args"]})
         config.update(top=top[:6], last_matrix="\n".join(
             "• %d%% · %s · DNS %s" % (e["total"], e["name"], e["dns"] or "системный") for e in final[:3]))
 
-        unreachable = len(m0) - len(reach)
+        unreachable = len(m0) - len(reach() & set(m0))
         note = ", недоступно ни с чем: %d" % unreachable if unreachable > 0 else ""
         tail = "" if best["total"] >= TARGET else ", цель %d%% не достигнута" % TARGET
         second = next((d for d in dns_final if d != best["dns"]), None)
         ok = self.apply(best["name"], best["args"], best["dns"], second)
-        self.status("%s: %s, итог %d%% (%s), DNS %s, проверено стратегий: %d%s%s" % (
+        self.status("%s: %s, итог %d%% (%s), DNS %s; проверено стратегий: %d%s%s" % (
             "ПРИМЕНЕНО" if ok else "НЕ УДАЛОСЬ ПРИМЕНИТЬ", best["name"], best["total"], fmt_groups(best["per"]),
             best["dns"] or "системный", len(tried), note, tail))
+
+    # ------------------------------------------------------------ свои сайты и режим «все сайты»
+    def _ensure_running(self):
+        if winws.winws_running():
+            return True
+        if not config.load().get("best"):
+            self.log("Сначала выполните подбор («Подобрать (быстро)»): обходу нужна рабочая стратегия")
+            return False
+        return self.start_best()
+
+    def _restart_bypass(self):
+        winws.kill_winws()
+        return self.start_best()
+
+    def add_site(self, text):
+        domain = bundle.normalize_domain(text)
+        if not domain:
+            self.log("«%s» не похоже на домен. Пример: example.com" % text)
+            return
+        root = bundle.current_root()
+        if not root:
+            self.log("Пакет zapret не скачан — сначала запустите подбор")
+            return
+        if not self._ensure_running():
+            return
+        dns = (config.load().get("best") or {}).get("dns")
+        hosts = [domain, "www." + domain]
+        self.set_progress("Проверяю %s до добавления…" % domain)
+        before = probe.check_hosts(dns, hosts)
+        added = bundle.add_user_site(root, domain)
+        self.set_progress("Перезапускаю обход со списком…")
+        self._restart_bypass()
+        after = probe.check_hosts(dns, hosts)
+        ok_b, ok_a = any(before.values()), any(after.values())
+        config.update(my_sites=sorted(set(config.load().get("my_sites", [])) | {domain}))
+        if ok_a and not ok_b:
+            self.status("%s: теперь открывается (раньше — нет). Сайт добавлен в обход" % domain)
+        elif ok_a and ok_b:
+            self.status("%s: открывается (и до добавления тоже — возможно, он и так не блокировался)" % domain)
+        elif not ok_a and not ok_b:
+            self.status("%s: не открывается и с обходом. Причины: блокировка по IP или региону (обходом не лечится), "
+                        "опечатка в домене или сайт использует ещё и другие домены" % domain)
+        else:
+            self.status("%s: после добавления стал открываться хуже — удалите его из списка" % domain)
+        if not added:
+            self.log("(домен уже был в списке)")
+
+    def remove_site(self, text):
+        domain = bundle.normalize_domain(text)
+        root = bundle.current_root()
+        if not domain or not root:
+            self.log("Введите домен, который нужно убрать из списка")
+            return
+        if bundle.remove_user_site(root, domain):
+            config.update(my_sites=[d for d in config.load().get("my_sites", []) if d != domain])
+            if winws.winws_running():
+                self._restart_bypass()
+            self.status("%s убран из списка обхода" % domain)
+        else:
+            self.log("%s в списке не найден" % domain)
+
+    def list_sites(self):
+        sites = config.load().get("my_sites", [])
+        self.log("Мои сайты в обходе: %s" % (", ".join(sites) if sites else "список пуст"))
+        root = bundle.current_root()
+        if root:
+            self.log("Режим «все сайты» (IPset): %s" % {"any": "ВКЛЮЧЁН", "none": "выключен", "loaded": "список Flowseal"}[bundle.ipset_mode(root)])
+
+    def set_all_sites(self, enabled):
+        root = bundle.current_root()
+        if not root:
+            self.log("Пакет zapret не скачан — сначала запустите подбор")
+            return
+        if not self._ensure_running():
+            return
+        dns = (config.load().get("best") or {}).get("dns")
+        self.set_progress("Проверяю зарубежные сайты до переключения…")
+        before = probe.check_hosts(dns, probe.FOREIGN_SAMPLE)
+        bundle.set_ipset_mode(root, "any" if enabled else "none")
+        self.set_progress("Перезапускаю обход…")
+        self._restart_bypass()
+        after = probe.check_hosts(dns, probe.FOREIGN_SAMPLE)
+        nb, na = sum(before.values()), sum(after.values())
+        opened = [h for h in after if after[h] and not before[h]]
+        closed = [h for h in after if before[h] and not after[h]]
+        if opened:
+            self.log("Стали открываться: %s" % ", ".join(opened))
+        if closed:
+            self.log("Перестали открываться: %s" % ", ".join(closed))
+        self.status("Режим «все сайты» %s: зарубежных сайтов открывается %d → %d из %d" % (
+            "ВКЛЮЧЁН" if enabled else "выключен", nb, na, len(probe.FOREIGN_SAMPLE)))
+        if enabled and na < nb:
+            self.log("⚠ С этим режимом открывается меньше сайтов — лучше выключить его")
 
     # ------------------------------------------------------------ Telegram (отдельный локальный прокси)
     def tg_start(self):
