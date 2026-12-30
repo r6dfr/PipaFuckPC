@@ -1,0 +1,83 @@
+name: Build Android TV APK
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "app/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Оригинальный ByeByeDPI берётся на ТОЙ версии, под которую написаны наши файлы (26.11.2026).
+  # Новее нельзя без проверки: в оригинале от 10.12 переписан TestService.kt.
+  UPSTREAM_REPO: https://github.com/romanvht/ByeByeDPI.git
+  UPSTREAM_SHA: e0061427e7d1fea14b4178c908c5f8c2d60d8b3f
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout our files
+        uses: actions/checkout@v4
+        with:
+          path: ours
+
+      - name: Fetch ByeByeDPI sources (pinned) with submodules
+        run: |
+          git clone "$UPSTREAM_REPO" bye
+          cd bye
+          git checkout "$UPSTREAM_SHA"
+          git submodule update --init --recursive
+
+      - name: Apply our changes on top
+        run: cp -r ours/app/. bye/app/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install SDK / NDK / CMake
+        continue-on-error: true
+        run: |
+          SDKM=$(find "$ANDROID_HOME/cmdline-tools" -path "*bin/sdkmanager" | head -n1)
+          echo "sdkmanager: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: bye
+
+      - name: Build release APK
+        working-directory: bye
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -PstrategiesRepo=${{ github.repository }} \
+            -PstrategiesBranch=${{ github.ref_name }}
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          APK=$(find bye/app/build/outputs/apk/release -name "*universal*.apk" | head -n1)
+          [ -z "$APK" ] && APK=$(find bye/app/build/outputs/apk/release -name "*.apk" | head -n1)
+          cp "$APK" out/PipaFuck-TV.apk
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PipaFuck-TV-apk
+          path: out/PipaFuck-TV.apk
+
+      - name: Publish release (stable download link)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: PipaFuck TV (последняя сборка)
+          files: out/PipaFuck-TV.apk
+          make_latest: false
